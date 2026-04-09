@@ -2,6 +2,107 @@
 
 ## Format IDs
 
+| format | extension    | codec / structure                                   | status       |
+|--------|--------------|-----------------------------------------------------|--------------|
+| 12     | `.cubemap`   | unknown (JXRC parse fails)                          | ❓ unknown   |
+| 13     | `.img`       | JPEG-LS 12-bit Bayer CFA (short exposure)           | ✅ decoded   |
+| 15     | `.cubemap`   | JXRC float32 — range in mm, 512×512                 | ✅ decoded   |
+| 16     | `.cubemap`   | JXRC float32 — reflectance 0–1, 512×512             | ✅ decoded   |
+| 17     | `.cubemap`   | OpenEXR DWA RGB panorama                            | ❌ undecodable (DWA chunk error) |
+| 18     | `.thumbnail` | 12-byte header + raw RGB bytes                      | ✅ decoded   |
+| 21     | `.scan`      | SCV6 → JXRC float32 range + JPEG intensity          | ✅ decoded   |
+| 22     | `.cubemap`   | JXRC float32 — all-NaN (purpose unknown)            | ❓ unclear   |
+| 23     | `.img`       | JPEG-LS 12-bit Bayer CFA (proper exposure, expIdx=3)| ✅ decoded   |
+
+---
+
+## Phase 0 — Reverse engineering & format documentation ✅
+
+- [x] Parse `project.rtc360` marker + job/setup discovery
+- [x] Parse Job XML: bundles, links, tags, thumbnail ref
+- [x] Parse `SetupPositions`: absolute 4×4 world-space pose per station
+- [x] Parse `.tag` files: pairwise 4×4 registration offsets (bundle adjustment inputs)
+- [x] Parse Setup XML: all slices, sensors, KinematicParameters (stored as raw JSON)
+- [x] Understand bundle/registration model:
+      `SetupPositions` = final registered world poses (scanner-computed, ready to use directly)
+      `RegistrationOffset` (.tag) = pairwise relative transforms fed into bundle adjustment
+      `Bundle`/`Link` = graph bookkeeping only — no re-registration needed by us
+- [x] Decode `.thumbnail` format=18 → PNG
+- [x] Decode `.scan` format=21: SCV6 → JXRC float32 range + JPEG intensity
+      IFD step_x/y = 96 mdeg (encoding artifact); actual angular res = 18 mdeg from ScanParameters
+      rows = azimuth (head rotation), cols = elevation (mirror, −150° to +150°)
+      Leica SDK formula: x=R·cos(el)·sin(az), y=R·cos(el)·cos(az), z=R·sin(el)
+- [x] Decode `.cubemap` fmt=15 (range mm), 16 (reflectance), 22 (all-NaN / unknown)
+- [x] fmt=17 OpenEXR DWA RGB panorama identified but undecodable (chunk table error in all libs)
+- [x] Python library `rtc360/` — full object model + loader
+- [x] CLI `read_project.py`
+- [x] `RTC360_FORMAT.md` — full binary format documentation
+- [x] Leica RTC360 SDK (C header) found and consulted — confirmed coordinate formula
+- [ ] Inspect `KinematicParameters` JSON — identify camera intrinsic parameters
+- [ ] Understand `.cubemap` format=12 encoding
+
+---
+
+## Phase 1 — Decoders ✅
+
+- [x] `rtc360/decoders/__init__.py`
+- [x] `rtc360/decoders/scan.py` — SCV6 decode, JXRC range + JPEG intensity
+- [x] `rtc360/decoders/cubemap.py` — fmt 15/16/22
+- [x] `rtc360/decoders/thumbnail.py` — fmt 18
+- [x] `rtc360/decoders/img.py` — JPEG-LS Bayer + bilinear demosaic + DNG colour matrix
+      expIdx=3 files (765 rows) give correct colour; expIdx=0-2 are short-exposure (avoid)
+      BlackLevel≈199–215, WhiteLevel=4095, RGGB pattern, ColorMatrix1 (XYZ_D50→Camera)
+
+---
+
+## Phase 2 — Point cloud geometry ✅
+
+- [x] `rtc360/assembly/scan.py`:
+      `parse_scan_parameters(toc)` — reads az/el start, step, pixel counts from Setup TOC XML
+      `slices_to_pointcloud(setup, max_slices=N)` — in-memory assembly (use max_slices for tests)
+      `scan_to_e57(setup, path)` — streaming E57 export, one slice at a time (~200 MB peak RAM)
+      `scan_to_las(setup, path, laz=True)` — streaming LAS/LAZ export
+      `apply_pose(xyz, pose)` — apply 4×4 SetupPosition matrix to transform to world frame
+- [x] Verified geometry: Z range −10 to +8 m for indoor Van Leeuwen setup ✓
+- [x] Streaming exports tested: 3 slices (25 M pts) → 402 MB E57 / 36 MB LAZ in 9 s
+
+---
+
+## Phase 3 — Export ✅
+
+- [x] `pip install pye57 laspy[lazrs]`
+- [x] `rtc360/export/e57.py` — `write_e57(path, xyz, intensity, rgb)`
+- [x] `rtc360/export/las.py` — `write_las(path, xyz, intensity, rgb, laz=False)`
+- [x] `rtc360/export/__init__.py`
+- [ ] `scripts/export_e57.py` — CLI: project path + job name → full E57
+- [ ] `scripts/export_las.py` — CLI: project path + job name → LAS/LAZ
+- [ ] Wire `scan_to_e57` / `scan_to_las` into CLI scripts with SetupPosition pose transform
+
+---
+
+## Phase 4 — Colour projection
+
+Assign RGB from camera tiles to LiDAR points.
+
+- [ ] Inspect `KinematicParameters` JSON — extract focal length, principal point, distortion,
+      and camera↔scanner extrinsic transform
+- [ ] `rtc360/assembly/colour.py`:
+      `colourise(xyz_local, setup) → colours: Nx3 uint8`
+      use expIdx=3 `.img` tiles; project local XYZ via extrinsic + intrinsics → pixel coords
+      sample bilinear RGB; keep nearest-camera assignment per point
+
+---
+
+## Deferred / optional
+
+- [ ] OpenEXR DWA decode — try `minexr` or older OpenEXR 2.x for cubemap fmt=17
+- [ ] HDR merge across all 5 exposure brackets per tile
+- [ ] Panorama stitching: stitch 180 `.img` tiles into 360° equirectangular
+- [ ] `.cubemap` format=12 reverse engineering
+
+
+## Format IDs
+
 | format | extension    | codec / structure                           | status     |
 |--------|--------------|---------------------------------------------|------------|
 | 12     | `.cubemap`   | unknown (JXRC parse fails)                  | ❓ unknown  |
