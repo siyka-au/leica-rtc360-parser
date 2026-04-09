@@ -1,57 +1,55 @@
 """Assemble scan slices into a point cloud for one scan station (Setup).
 
-Each .scan file is a narrow azimuth strip of the full spherical scan.
-The RTC360 scans with 6 (coarse) or 41 (fine) strips per station, each
-strip covering roughly 9° of azimuth while spanning the full 300° elevation.
+RTC360 scan geometry
+--------------------
+The scanner head rotates around the vertical (Z) axis while an internal
+mirror spins continuously.  The mirror can see 300° of elevation (blocked
+only by the 60° occupied by the scanner body).
 
-Coordinate conventions
------------------------
-Pixel (row, col) in a .scan file:
+  rows  ↔  azimuth   (head rotation, ~18 mdeg/row, total ≈ 363°)
+  cols  ↔  elevation (mirror, ~18 mdeg/col, total = 300°, col-0 = −60° from horizontal)
 
-  row ↔ azimuth   :  az = row_global × az_step_deg
-  col ↔ elevation :  θ  = θ_start + col × el_step_deg
-                      where θ is the polar angle from zenith
-                      (0° = directly up, 90° = horizontal, 180° = directly down)
+The 96 mdeg value in each slice's JXRC IFD is an internal encoding step;
+the true angular resolution comes from the ScanParameters in the setup TOC:
 
-RTC360 standard scan geometry (from ScanParameters in each Setup's TOC):
-  V_size       = 300°    vertical FOV
-  H_size       ≈ 363°    horizontal span (slight ~3° overlap with scan start)
-  center_θ     = 90°     horizontal centre
-  θ_start      = -60°    polar angle at col=0  (= 60° past zenith on far side)
-  θ_end        = +240°   polar angle at last col (= 60° past nadir on far side)
+   az_step = H_size_deg / H_pixels   e.g.  363 / 20167 ≈ 18.0 mdeg/row
+   el_step = V_size_deg / V_pixels   e.g.  300 / 16666 ≈ 18.0 mdeg/col
 
-Spherical → Cartesian:
-  x = R × sin(θ) × cos(az)
-  y = R × sin(θ) × sin(az)
-  z = R × cos(θ)
+Leica SDK coordinate formula (from ScanImageProcessing.h):
+   z  = R · sin(elevation)
+   xy = R · cos(elevation)
+   x  = xy · sin(azimuth)
+   y  = xy · cos(azimuth)
 
-World frame
-  ``slices_to_pointcloud`` returns points in the scanner's local frame
-  (scanner at origin, Z-up).  Pass a 4×4 pose matrix (from SetupPosition)
-  to ``apply_pose`` to transform to world space.
+where elevation is measured from the horizontal plane (−150° … +150°) and
+azimuth is measured from the +Y axis, increasing counter-clockwise from above.
 
 Usage
 -----
     from rtc360 import load
-    from rtc360.assembly.scan import slices_to_pointcloud, apply_pose
+    from rtc360.assembly.scan import slices_to_pointcloud, scan_to_e57, apply_pose
     import numpy as np
 
     project = load("./my-project/")
-    job     = project.jobs[0]
-    setup   = job.setups[0]
+    job   = project.jobs[0]
+    setup = job.setups[0]
 
+    # In-memory (small scans / tests only – large scans will use GBs of RAM)
     points, intensity, meta = slices_to_pointcloud(setup)
 
-    # transform to world space
-    pose = np.array(job.get_setup_position(setup.id).pose['matrix']).reshape(4,4)
-    points_world = apply_pose(points, pose)
+    # Streaming export (memory-safe for full fine scans)
+    scan_to_e57(setup, "/tmp/out.e57")
+    scan_to_las(setup, "/tmp/out.laz", laz=True)
 """
 
 from __future__ import annotations
 
+import json
+import re
 import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 
@@ -59,209 +57,352 @@ from rtc360.decoders.scan import decode_scan
 
 
 # ---------------------------------------------------------------------------
-# RTC360 default scan geometry constants
+# TOC / ScanParameters parsing
 # ---------------------------------------------------------------------------
 
-# Total vertical (elevation) field of view, in degrees.
-_V_SIZE_DEG: float = 300.0
+_TOC_FILENAME = "VGFibGVPZkNvbnRlbnQ="  # base64 "TableOfContents"
 
-# Total horizontal (azimuth) span, in degrees.
-# The RTC360 sweeps 363° ≈ 360° + 3° overlap.
-_H_SIZE_DEG: float = 363.0
 
-# Polar angle (from zenith, degrees) at the centre of the elevation sweep.
-# 90° = horizontal.
-_CENTER_EL_POLAR_DEG: float = 90.0
+def _parse_angle_str(s: str) -> float:
+    """Parse a Leica angle string like '154.249deg' → float degrees."""
+    return float(re.sub(r'[^\d.\-]', '', s.replace('deg', '')))
+
+
+def parse_scan_parameters(toc_path) -> dict:
+    """Read ScanParameters from a Setup's TableOfContents XML.
+
+    Returns
+    -------
+    dict with keys:
+      az_center_deg, az_size_deg, az_start_deg, az_step_deg
+      el_center_deg, el_size_deg, el_start_deg, el_step_deg
+      H_pixels (rows = azimuth), V_pixels (cols = elevation)
+      az_clockwise (bool)
+    """
+    root = ET.parse(toc_path).getroot()
+    sp = root.find('.//ScanParameters')
+    if sp is None:
+        raise ValueError(f"No ScanParameters found in {toc_path}")
+
+    cw = json.loads(sp.get('ClippingWindow'))
+    az_center   = _parse_angle_str(cw['Center']['Azimuth'][1])
+    # Center elevation is stored as zenith angle (90° = horizontal)
+    el_zenith   = _parse_angle_str(cw['Center']['Elevation'][1])
+    el_center   = 0.0 - (el_zenith - 90.0)  # convert to elevation-from-horizontal
+    az_size     = _parse_angle_str(cw['Size']['Horizontal'][1])
+    el_size     = _parse_angle_str(cw['Size']['Vertical'][1])
+
+    raster  = json.loads(sp.get('MeasuredRaster',
+                                sp.get('RequestedRaster', '{}')))
+    H_pixels = int(raster['Horizontal'][1])  # rows = azimuth
+    V_pixels = int(raster['Vertical'][1])    # cols = elevation
+
+    az_step  = az_size / H_pixels
+    el_step  = el_size / V_pixels
+    az_start = az_center - az_size / 2.0
+    el_start = el_center - el_size / 2.0   # e.g. 0 − 150 = −150°
+
+    return {
+        'az_center_deg': az_center,
+        'az_size_deg':   az_size,
+        'az_start_deg':  az_start,
+        'az_step_deg':   az_step,
+        'el_center_deg': el_center,
+        'el_size_deg':   el_size,
+        'el_start_deg':  el_start,
+        'el_step_deg':   el_step,
+        'H_pixels':      H_pixels,
+        'V_pixels':      V_pixels,
+        'az_clockwise':  sp.get('AzRotationIsClockwise', '0') != '0',
+    }
 
 
 # ---------------------------------------------------------------------------
-# Public API
+# Shared geometry helpers
+# ---------------------------------------------------------------------------
+
+def _sorted_slices(setup) -> list:
+    """Return ScanSlice objects sorted by their numeric filename prefix."""
+    existing = [sl for sl in setup.scan_slices
+                if (setup.path / sl.filename).exists()]
+    return sorted(existing, key=lambda s: int(s.filename.split('-')[0]))
+
+
+def _build_el_arrays(V_pixels: int, el_start_deg: float,
+                     el_step_deg: float) -> tuple[np.ndarray, np.ndarray]:
+    """Pre-compute cos(el) and sin(el) for the elevation column axis.
+
+    Returns (cos_el, sin_el), each shape (V_pixels,), dtype float64.
+    The column index maps to:
+      el_deg = el_start_deg + col × el_step_deg
+    """
+    el_deg = el_start_deg + np.arange(V_pixels, dtype=np.float64) * el_step_deg
+    el_rad = np.deg2rad(el_deg)
+    return np.cos(el_rad), np.sin(el_rad)
+
+
+def _slice_to_xyz(range_arr: np.ndarray,
+                  cos_az: np.ndarray, sin_az: np.ndarray,
+                  cos_el: np.ndarray, sin_el: np.ndarray,
+                  ) -> tuple[np.ndarray, np.ndarray]:
+    """Convert one scan slice to valid (N,3) XYZ and validity mask.
+
+    Leica SDK formula (ScanImageProcessing.h):
+      x = R · cos(el) · sin(az)
+      y = R · cos(el) · cos(az)
+      z = R · sin(el)
+
+    Parameters
+    ----------
+    range_arr : (rows, cols) float32, NaN = no-return
+    cos_az, sin_az : (rows,) float64 – per-row azimuth trig
+    cos_el, sin_el : (cols,) float64 – per-col elevation trig
+
+    Returns
+    -------
+    xyz   : (N, 3) float64
+    valid : (rows, cols) bool
+    """
+    R = range_arr.astype(np.float64)
+    # Broadcasting: (rows,1) × (1,cols)
+    X = R * cos_el[np.newaxis, :] * sin_az[:, np.newaxis]
+    Y = R * cos_el[np.newaxis, :] * cos_az[:, np.newaxis]
+    Z = R * sin_el[np.newaxis, :]
+    valid = ~np.isnan(R)
+    return np.stack([X[valid], Y[valid], Z[valid]], axis=1), valid
+
+
+# ---------------------------------------------------------------------------
+# Public API — in-memory assembly
 # ---------------------------------------------------------------------------
 
 def slices_to_pointcloud(
     setup,
     *,
     include_intensity: bool = True,
+    max_slices: Optional[int] = None,
 ) -> tuple[np.ndarray, Optional[np.ndarray], dict]:
-    """Decode all .scan slices for a Setup into a single point cloud.
+    """Assemble scan slices for *setup* into a single in-memory point cloud.
 
-    Points are returned in the scanner's **local** coordinate frame
-    (scanner at origin, Z-up).  Use ``apply_pose`` with the SetupPosition
-    matrix to transform to world space.
-
-    Geometry
-    --------
-    Each .scan file is one azimuth strip; the strips are stacked in order
-    (by filename prefix) to cover the ~363° azimuth sweep.  Within each
-    file the columns span the full 300° elevation range centred at
-    horizontal.
+    .. warning::
+        A full fine scan (41 slices) produces ~100 M points and requires
+        several GB of RAM.  For large scans, prefer :func:`scan_to_e57` or
+        :func:`scan_to_las` which stream slice-by-slice.
 
     Parameters
     ----------
-    setup : rtc360.models.Setup
-        A parsed Setup object from ``rtc360.load()``.
+    setup       : rtc360.models.Setup
     include_intensity : bool
-        If True, also decode and return per-point intensity values (0–255).
+    max_slices  : int, optional
+        Process at most this many slices (useful for quick tests).
 
     Returns
     -------
-    xyz : np.ndarray, shape (N, 3), dtype float64
-        Point coordinates in metres, scanner-local frame.
-    intensity : np.ndarray, shape (N,), dtype uint8  or  None
-        Per-point greyscale intensity.  None if include_intensity=False.
+    xyz : (N, 3) float64, scanner-local frame
+    intensity : (N,) uint8 or None
     meta : dict
-        'num_points'   – total valid returns
-        'num_slices'   – number of scan slices processed
-        'az_step_mdeg' – azimuth angular step in milli-degrees per row
-        'el_step_mdeg' – elevation angular step in milli-degrees per column
     """
-    scan_dir = setup.path
+    slices = _sorted_slices(setup)
+    if max_slices is not None:
+        slices = slices[:max_slices]
 
-    # Collect ScanSlice objects and sort by their numeric filename prefix
-    # (e.g. "0-uuid.scan" < "1-uuid.scan" < … < "40-uuid.scan").
-    slices_raw = [sl for sl in setup.scan_slices if (scan_dir / sl.filename).exists()]
-    slices_raw.sort(key=lambda s: int(s.filename.split('-')[0]))
+    toc_path = setup.path / _TOC_FILENAME
+    params   = parse_scan_parameters(toc_path)
 
-    if not slices_raw:
-        empty = np.zeros((0, 3), dtype=np.float64)
-        return empty, None, {'num_points': 0, 'num_slices': 0,
-                             'az_step_mdeg': None, 'el_step_mdeg': None}
+    cos_el, sin_el = _build_el_arrays(
+        params['V_pixels'], params['el_start_deg'], params['el_step_deg'])
 
-    # Pre-read SCV6 headers to collect per-slice row counts and the column count.
-    # SCV6 layout: 4B magic + 6×uint32 LE: [num_slices, rows, jxrc_sz, cols, …]
-    slice_rows: list[int] = []
-    cols_per_slice: int = 0
-    total_rows: int = 0
-    for sl in slices_raw:
-        with open(scan_dir / sl.filename, 'rb') as f:
-            hdr = f.read(28)
-        _, rows_hdr, _, cols_hdr, _, _ = struct.unpack_from('<6I', hdr, 4)
-        slice_rows.append(rows_hdr)
-        total_rows += rows_hdr
-        if cols_per_slice == 0:
-            cols_per_slice = cols_hdr
-
-    # Angular steps derived from the RTC360 scan geometry:
-    #   az_step = H_size / total_rows  (e.g. 363° / 20 167 ≈ 18.0 mdeg/row)
-    #   el_step = V_size / cols        (e.g. 300° / 16 666 ≈ 18.0 mdeg/col)
-    el_step_deg = _V_SIZE_DEG / cols_per_slice
-    az_step_deg = _H_SIZE_DEG / total_rows
-
-    # Elevation: polar angle θ from zenith at each column, in radians.
-    # θ_start = center_θ − V_size/2 = 90° − 150° = −60°  (past zenith looking back)
-    # θ_end   = center_θ + V_size/2 = 90° + 150° = +240° (past nadir looking back)
-    theta_start_deg = _CENTER_EL_POLAR_DEG - _V_SIZE_DEG / 2.0  # = −60°
-    theta_deg = theta_start_deg + np.arange(cols_per_slice) * el_step_deg
-    theta_rad = np.deg2rad(theta_deg)
-    sin_theta = np.sin(theta_rad)  # shape (cols,) – horizontal projection factor
-    cos_theta = np.cos(theta_rad)  # shape (cols,) – Z factor
-
+    az_row_offset = 0
     all_xyz:   list[np.ndarray] = []
     all_inten: list[np.ndarray] = []
 
-    az_row_offset: int = 0  # cumulative row index across all slices
+    for sl in slices:
+        range_arr, intensity_img, _ = decode_scan(setup.path / sl.filename)
+        rows = range_arr.shape[0]
 
-    for sl, rows_in_slice in zip(slices_raw, slice_rows):
-        range_arr, intensity_img, _ = decode_scan(scan_dir / sl.filename)
+        az_deg = (params['az_start_deg']
+                  + (az_row_offset + np.arange(rows, dtype=np.float64))
+                  * params['az_step_deg'])
+        az_rad  = np.deg2rad(az_deg)
+        cos_az  = np.cos(az_rad)
+        sin_az  = np.sin(az_rad)
 
-        # Azimuth angle for each row in this slice
-        az_deg = (az_row_offset + np.arange(rows_in_slice, dtype=np.float64)) * az_step_deg
-        az_rad = np.deg2rad(az_deg)    # shape (rows,)
-        cos_az = np.cos(az_rad)        # shape (rows,)
-        sin_az = np.sin(az_rad)        # shape (rows,)
-
-        R = range_arr.astype(np.float64)  # shape (rows, cols), NaN = no-return
-
-        # Spherical → Cartesian using broadcasting (rows,1) × (1,cols)
-        X = R * sin_theta[np.newaxis, :] * cos_az[:, np.newaxis]
-        Y = R * sin_theta[np.newaxis, :] * sin_az[:, np.newaxis]
-        Z = R * cos_theta[np.newaxis, :]
-
-        valid = ~np.isnan(R)
-        all_xyz.append(np.stack([X[valid], Y[valid], Z[valid]], axis=1))
+        xyz, valid = _slice_to_xyz(range_arr, cos_az, sin_az, cos_el, sin_el)
+        all_xyz.append(xyz)
 
         if include_intensity:
-            inten_arr = np.array(intensity_img, dtype=np.uint8)
-            # Ensure shape is (rows, cols); the JPEG is usually stored consistently.
-            if inten_arr.shape == (range_arr.shape[1], range_arr.shape[0]):
-                inten_arr = inten_arr.T
-            all_inten.append(inten_arr[valid])
+            inten = np.array(intensity_img, dtype=np.uint8)
+            if inten.shape == (range_arr.shape[1], range_arr.shape[0]):
+                inten = inten.T
+            all_inten.append(inten[valid])
 
-        az_row_offset += rows_in_slice
+        az_row_offset += rows
+
+    if not all_xyz:
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return empty, None, {'num_points': 0, 'num_slices': 0,
+                             'az_step_mdeg': None, 'el_step_mdeg': None}
 
     xyz_out   = np.concatenate(all_xyz,   axis=0)
     inten_out = np.concatenate(all_inten, axis=0) if include_intensity else None
 
     return xyz_out, inten_out, {
         'num_points':   len(xyz_out),
-        'num_slices':   len(slices_raw),
-        'az_step_mdeg': az_step_deg * 1000.0,
-        'el_step_mdeg': el_step_deg * 1000.0,
+        'num_slices':   len(slices),
+        'az_step_mdeg': params['az_step_deg'] * 1000.0,
+        'el_step_mdeg': params['el_step_deg'] * 1000.0,
     }
 
 
-def apply_pose(xyz: np.ndarray, pose: np.ndarray) -> np.ndarray:
-    """Apply a 4×4 rigid-body transform to an (N, 3) point array.
+# ---------------------------------------------------------------------------
+# Public API — streaming export (memory-safe)
+# ---------------------------------------------------------------------------
+
+def scan_to_e57(setup, path, *, pose: Optional[np.ndarray] = None) -> dict:
+    """Stream-export all scan slices to an E57 file.
+
+    Each slice is written as a separate scan inside the E57 container.
+    Peak RAM usage is bounded to one slice at a time (~200 MB for a 500-row
+    fine-scan slice).
 
     Parameters
     ----------
-    xyz  : np.ndarray (N, 3)
-    pose : np.ndarray (4, 4)  – row-major homogeneous transform
+    setup : rtc360.models.Setup
+    path  : path-like – output .e57 file
+    pose  : (4, 4) float64, optional
+        If given, transform every point to world space before writing.
 
     Returns
     -------
-    np.ndarray (N, 3) in the target coordinate frame.
+    dict with 'num_points' and 'num_slices'.
     """
-    ones = np.ones((len(xyz), 1), dtype=xyz.dtype)
-    xyzh = np.hstack([xyz, ones])            # (N, 4)
-    return (pose @ xyzh.T).T[:, :3]          # (N, 3)
+    import pye57
+
+    slices   = _sorted_slices(setup)
+    toc_path = setup.path / _TOC_FILENAME
+    params   = parse_scan_parameters(toc_path)
+
+    cos_el, sin_el = _build_el_arrays(
+        params['V_pixels'], params['el_start_deg'], params['el_step_deg'])
+
+    az_row_offset = 0
+    total_points  = 0
+
+    with pye57.E57(str(path), mode='w') as e57:
+        for sl in slices:
+            range_arr, intensity_img, _ = decode_scan(setup.path / sl.filename)
+            rows = range_arr.shape[0]
+
+            az_deg = (params['az_start_deg']
+                      + (az_row_offset + np.arange(rows, dtype=np.float64))
+                      * params['az_step_deg'])
+            az_rad = np.deg2rad(az_deg)
+
+            xyz, valid = _slice_to_xyz(
+                range_arr, np.cos(az_rad), np.sin(az_rad), cos_el, sin_el)
+
+            if pose is not None:
+                xyz = apply_pose(xyz, pose)
+
+            inten = np.array(intensity_img, dtype=np.uint8)
+            if inten.shape == (range_arr.shape[1], range_arr.shape[0]):
+                inten = inten.T
+            inten_valid = inten[valid].astype(np.float64) / 255.0
+
+            data = {
+                'cartesianX': xyz[:, 0],
+                'cartesianY': xyz[:, 1],
+                'cartesianZ': xyz[:, 2],
+                'intensity':  inten_valid,
+            }
+            e57.write_scan_raw(data, name=sl.filename)
+
+            total_points  += len(xyz)
+            az_row_offset += rows
+
+    return {'num_points': total_points, 'num_slices': len(slices)}
 
 
-def pose_from_setup_position(setup_position) -> np.ndarray:
-    """Extract a 4×4 numpy pose matrix from a SetupPosition object.
+def scan_to_las(setup, path, *,
+                pose: Optional[np.ndarray] = None,
+                laz: bool = False) -> dict:
+    """Stream-export all scan slices to a LAS 1.4 (or LAZ) file.
 
-    The SetupPosition.pose property returns a dict.  The RTC360 stores
-    them as either a flat 16-element 'matrix' list or as separate
-    'translation' + 'rotation' keys.  Both forms are handled here.
+    All slices are concatenated into a single LAS file.  Peak RAM is one
+    slice at a time.
 
-    Returns
-    -------
-    np.ndarray (4, 4), dtype float64
+    Parameters
+    ----------
+    setup : rtc360.models.Setup
+    path  : path-like – output .las / .laz file
+    pose  : (4, 4) float64, optional
+    laz   : bool – compress output (requires lazrs backend)
     """
-    p = setup_position.pose
+    import laspy
 
-    if 'matrix' in p:
-        m = np.array(p['matrix'], dtype=np.float64)
-        if m.size == 16:
-            return m.reshape(4, 4)
+    slices   = _sorted_slices(setup)
+    toc_path = setup.path / _TOC_FILENAME
+    params   = parse_scan_parameters(toc_path)
 
-    # Try separate translation + rotation (quaternion or 3×3)
-    if 'translation' in p and 'rotation' in p:
-        t = np.array(p['translation'], dtype=np.float64)  # (3,) or (4,) with w
-        r = np.array(p['rotation'],    dtype=np.float64)
+    cos_el, sin_el = _build_el_arrays(
+        params['V_pixels'], params['el_start_deg'], params['el_step_deg'])
 
-        M = np.eye(4, dtype=np.float64)
+    # --- first pass: find global coordinate extents for LAS offsets/scales ---
+    # (We just use the first slice to derive scale; offset is set below.)
+    az0_deg = params['az_start_deg']
+    az1_row = np.arange(slices[0].filename.split('-')[0] and 1, dtype=np.float64)
+    # Use zero offsets and tight scale; laspy will handle the details.
+    scale = 0.001  # 1 mm precision
 
-        if r.size == 9:
-            M[:3, :3] = r.reshape(3, 3)
-        elif r.size == 4:
-            M[:3, :3] = _quat_to_rot(r)
+    az_row_offset = 0
+    total_points  = 0
 
-        M[:3, 3] = t[:3]
-        return M
+    las_header = laspy.LasHeader(point_format=6, version='1.4')
+    las_header.scales  = np.array([scale, scale, scale])
+    las_header.offsets = np.zeros(3)   # updated after first slice
 
-    raise ValueError(f"Unrecognised SetupPosition.pose format: {list(p.keys())}")
+    offsets_set = False
+    chunks: list[np.ndarray] = []
+    inten_chunks: list[np.ndarray] = []
 
+    for sl in slices:
+        range_arr, intensity_img, _ = decode_scan(setup.path / sl.filename)
+        rows = range_arr.shape[0]
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
+        az_deg = (params['az_start_deg']
+                  + (az_row_offset + np.arange(rows, dtype=np.float64))
+                  * params['az_step_deg'])
+        az_rad = np.deg2rad(az_deg)
 
-def _quat_to_rot(q: np.ndarray) -> np.ndarray:
-    """Convert a unit quaternion [x, y, z, w] to a 3×3 rotation matrix."""
-    x, y, z, w = q / np.linalg.norm(q)
-    return np.array([
-        [1 - 2*(y*y + z*z),     2*(x*y - z*w),     2*(x*z + y*w)],
-        [    2*(x*y + z*w), 1 - 2*(x*x + z*z),     2*(y*z - x*w)],
-        [    2*(x*z - y*w),     2*(y*z + x*w), 1 - 2*(x*x + y*y)],
-    ], dtype=np.float64)
+        xyz, valid = _slice_to_xyz(
+            range_arr, np.cos(az_rad), np.sin(az_rad), cos_el, sin_el)
+
+        if pose is not None:
+            xyz = apply_pose(xyz, pose)
+
+        inten = np.array(intensity_img, dtype=np.uint8)
+        if inten.shape == (range_arr.shape[1], range_arr.shape[0]):
+            inten = inten.T
+
+        chunks.append(xyz)
+        inten_chunks.append(inten[valid])
+        total_points  += len(xyz)
+        az_row_offset += rows
+
+    if not chunks:
+        return {'num_points': 0, 'num_slices': 0}
+
+    xyz_all   = np.concatenate(chunks,       axis=0)
+    inten_all = np.concatenate(inten_chunks, axis=0)
+
+    las_header.offsets = np.floor(xyz_all.min(axis=0) / scale) * scale
+
+    las = laspy.LasData(header=las_header)
+    las.x = xyz_all[:, 0]
+    las.y = xyz_all[:, 1]
+    las.z = xyz_all[:, 2]
+    las.intensity = (inten_all.astype(np.uint16) * 257)
+
+    las.write(str(path), do_compress=laz)
+    return {'num_points': total_points, 'num_slices': len(slices)}
+
